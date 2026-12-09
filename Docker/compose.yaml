@@ -1,10 +1,13 @@
 #make BOLDdistilled lib persist.
 
+name: bip
+
 services:
   bip:
     build:
       context: .
-    image: ghcr.io/cbg-innov/bip:latest
+    image: ghcr.io/cbg-innov/bip:${BIP_VERSION:-latest}
+    pull_policy: missing
     working_dir: /BIP
     volumes:
       - reflib:/BIP/REFS

@@ -1,7 +1,7 @@
 #!/bin/bash
 # BIP version: the single place it is defined. Bump it for each release; it is written
 # to publication_metrics.txt so every run records the version that produced it.
-BIP_VERSION="1.1.0"
+BIP_VERSION="1.2.0"
 # Usage: bash BIP.sh --platform <illumina_pe|pacbio|nanopore|other> [options] <RunName>
 # Run with no arguments (other than --platform/<RunName>) to use the defaults below.
 
@@ -57,6 +57,12 @@ error_umi2=0.125
 # Percentage of mismatches allowed in the forward/reverse primers.
 error_primer1=0.2
 error_primer2=0.2
+# Minimum and maximum lengths of whole reads (sequence + primers, with UMIs and flanks still attached),
+# checked right after primer recognition. These are mainly in place to remove primer dimers and other
+# sequencing errors, and are kept loose to allow for markers of variable length. The primer pair's
+# Min/Max amplicon length from the parameters file is then applied to the reads after primer trimming.
+min_read_and_primer_length=100
+max_read_and_primer_length=1000
 # Controls how "satellite OTUs" are removed. Default will result in a min read of 5.
 minreadssatellite=0.00000625
 # Minimum overlap needed for a BIN to match to an OTU. Default is 75% of expected amplicon size.
@@ -67,6 +73,9 @@ chimera_mindiv=0.0005
 # Parameters for VSEARCH's usearch_global command (BIN matching).
 # maxaccepts/maxrejects are set well above vsearch's defaults (1/32) so the search keeps
 # going past the first acceptable hit and reports the closest one, not just the first found.
+# Lowest identity searched for the nearest library record of each OTU. The record is reported
+# whatever its identity; the OTU is a BIN_MATCH only at or above the BIN assign threshold.
+bin_search_id=0.75
 bin_maxhits=1
 bin_maxaccepts=32
 bin_maxrejects=256
@@ -158,12 +167,24 @@ while [[ $# -gt 0 ]]; do
             minoverlap="$2"
             shift 2
             ;;
+        --min_read_and_primer_length)
+            min_read_and_primer_length="$2"
+            shift 2
+            ;;
+        --max_read_and_primer_length)
+            max_read_and_primer_length="$2"
+            shift 2
+            ;;
         --chimera_abskew)
             chimera_abskew="$2"
             shift 2
             ;;
         --chimera_mindiv)
             chimera_mindiv="$2"
+            shift 2
+            ;;
+        --bin_search_id)
+            bin_search_id="$2"
             shift 2
             ;;
         --bin_maxhits)
@@ -241,6 +262,12 @@ esac
 
 if [[ ! "$coi_expected_lengths" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
     echo "ERROR: coi_expected_lengths must be a comma-separated list of integers (got '$coi_expected_lengths')"
+    exit 1
+fi
+
+if [[ ! "$min_read_and_primer_length" =~ ^[0-9]+$ || ! "$max_read_and_primer_length" =~ ^[0-9]+$ ]] \
+    || (( min_read_and_primer_length > max_read_and_primer_length )); then
+    echo "ERROR: --min_read_and_primer_length and --max_read_and_primer_length must be whole numbers, min <= max (got '$min_read_and_primer_length' and '$max_read_and_primer_length')"
     exit 1
 fi
 
@@ -401,8 +428,10 @@ sanitize_headers() {
     local infile="$1"
     local outfile="$2"
 
+    # keep the read ID up to the first whitespace (PacBio IDs such as m64073e_260717_184723/45/ccs contain
+    # "_", and cutting there gave every read the same name)
     seqkit replace \
-        -p '^([^[:space:]_]+).*' \
+        -p '^([^[:space:]]+).*' \
         -r '$1' \
         "$infile" > "$outfile"
 }
@@ -421,6 +450,8 @@ log_step() {
 bin_failures=()
 # Primer pairs where almost no reads matched a UMI pair, repeated at the end of the run.
 umi_warnings=()
+# Reference files each primer pair used, written to publication_metrics.txt.
+refs_used=()
 
 process_all_primers() {
     for d in */; do
@@ -466,6 +497,25 @@ sampletask_core() {
     ' "$fasta" > "${sampleid}_trimmed.fasta"
 
     mv "${sampleid}_trimmed.fasta" "$fasta"
+
+    # ---------------------------
+    # Amplicon length of the trimmed reads
+    # ---------------------------
+    # The length filter after primer recognition sees whole reads (with UMIs and flanks) and uses the loose
+    # --min/--max_read_and_primer_length. A read whose primer sites were found close together (a concatemer,
+    # a chimera, an internal primer-like site) passes it and is only now cut to a short insert, which indel
+    # correction would pad with Ns to full length. The primer pair's min/max amplicon length therefore
+    # applies here, to the trimmed reads.
+    local nbefore nafter
+    nbefore=$(grep -c '^>' "$fasta")
+    seqkit seq -w 0 -m "$minlen" -M "$maxlen" "$fasta" > "${sampleid}_len.fasta" && mv "${sampleid}_len.fasta" "$fasta"
+    nafter=$(grep -c '^>' "$fasta")
+    (( nbefore > nafter )) && echo "   $(( nbefore - nafter )) of $nbefore trimmed reads outside $minlen-$maxlen bp removed"
+    if (( nafter == 0 )); then
+        echo "No reads of $sampleid within the amplicon length range"
+        echo "no_otus" > "${sampleid}.status"
+        return
+    fi
 
 
     echo -e "\n#################################################################"
@@ -615,7 +665,7 @@ sampletask_core() {
     # Generate primary OTU consensuses
     # ---------------------------
 
-    Rscript "$scripts_directory/bip1_otu-consensus.R" "$sampleid" "$(pwd)" primary
+    Rscript "$scripts_directory/bip1_otu-consensus.R" "$sampleid" "$(pwd)" primary "$platform"
 
     # ---------------------------
     # Secondary OTU clustering
@@ -662,7 +712,7 @@ sampletask_core() {
     # Generate secondary OTU consensuses
     # ---------------------------
 
-    Rscript "$scripts_directory/bip1_otu-consensus.R" "$sampleid" "$(pwd)" secondary
+    Rscript "$scripts_directory/bip1_otu-consensus.R" "$sampleid" "$(pwd)" secondary "$platform"
 
     # ---------------------------
     # Restore original reads into final OTUs
@@ -799,13 +849,15 @@ process_primer_dir() {
     echo "Processing $name..."
 
     # ---------------------------
-    # Filter by length
+    # Filter by length: whole reads, with UMIs and primers still attached, so the loose
+    # --min/--max_read_and_primer_length apply here; the primer pair's min/max amplicon
+    # length applies later, to the trimmed reads (sampletask_core)
     # ---------------------------
 
     T=$(date +%s); TL=$(date "+%Y-%m-%d %H:%M:%S")
 
     local len_fq="${name}.len.fastq"
-    filter_by_length "$name" "$fq" "$len_fq" "$minlen" "$maxlen"
+    filter_by_length "$name" "$fq" "$len_fq" "$min_read_and_primer_length" "$max_read_and_primer_length"
 
     T2=$(date +%s); T2L=$(date "+%Y-%m-%d %H:%M:%S")
     log_step "${name}:Size filtering" "$TL" "$T2L" $(( T2 - T ))
@@ -1348,7 +1400,9 @@ process_primer_dir() {
             fi
             errcorr_ref="${errcorr_refs[0]}"
         fi
-        python3.11 "$scripts_directory/bip2_homopolymer_error_fix.py" "$runid".fasta "$errcorr_ref" "$coi_expected_lengths"
+        refs_used+=("${name}: $(basename "$errcorr_ref") (indel correction)")
+        python3.11 "$scripts_directory/bip2_homopolymer_error_fix.py" "$runid".fasta "$errcorr_ref" "$coi_expected_lengths" \
+            || { echo "ERROR: indel correction (bip2) failed for $name (see the messages above)"; exit 1; }
 
         # combine trimmed/corrected and un-trimmed/un-corrected sequences into a single FASTA file
         awk '/^>/{if (seq) print seq; print; seq=""; next} {seq=seq $0} END{print seq}' problem_seqs.fasta > problem_seqs_singleline.fasta
@@ -1361,8 +1415,53 @@ process_primer_dir() {
         mv "$runid".fasta "$runid".corrected.fasta
     fi
 
-    # Chimera screening of OTU consensus sequences (non-PE / long-read mode)
-    if [[ "$chimera_early" -eq 0 && "$ampsize" -ge 200 ]]; then
+    # ---------------------------
+    # Merge OTUs within a sample whose sequences are identical after indel correction: they are one
+    # OTU, and left separate they split its reads and can tie. The OTU with the most reads is kept
+    # (ties: lowest OTU number), read counts are summed, component reads combined, merges logged.
+    # ---------------------------
+    awk -v log_file="${runid}__${name}__merged_OTUs.tsv" '
+    /^$/ { next }
+    /^>/ { n++; hdr[n] = substr($0, 2); seq[n] = ""; next }
+    { seq[n] = seq[n] $0 }
+    END {
+        print "Sample\tKeptOTU\tMergedOTU\tMergedOTUReads" > log_file
+        for (i = 1; i <= n; i++) {
+            split(hdr[i], f, "|")
+            sample[i] = f[1]; otu[i] = f[2]
+            reads[i] = f[3]; sub(/^reads-/, "", reads[i]); reads[i] += 0
+            otunum[i] = otu[i]; sub(/^OTU/, "", otunum[i]); otunum[i] += 0
+            key = sample[i] SUBSEP toupper(seq[i])
+            if (!(key in keep)) { keep[key] = i; continue }
+            k = keep[key]
+            if (reads[i] > reads[k] || (reads[i] == reads[k] && otunum[i] < otunum[k])) keep[key] = i
+        }
+        for (i = 1; i <= n; i++) {
+            k = keep[sample[i] SUBSEP toupper(seq[i])]
+            if (k != i) { absorbed[i] = 1; total[k] += reads[i]; print sample[i] "\t" otu[k] "\t" otu[i] "\t" reads[i] > log_file }
+        }
+        for (i = 1; i <= n; i++) {
+            if (i in absorbed) continue
+            h = hdr[i]
+            if (total[i] > 0) sub(/\|reads-[0-9]+/, "|reads-" (reads[i] + total[i]), h)
+            print ">" h; print seq[i]
+        }
+    }' "$runid".corrected.fasta > "$runid".corrected.merged.fasta
+    mv "$runid".corrected.merged.fasta "$runid".corrected.fasta
+    tail -n +2 "${runid}__${name}__merged_OTUs.tsv" | while IFS=$'\t' read -r sample keptotu mergedotu mergedreads; do
+        if [[ -f OTU_Component_Reads/"${sample}_${mergedotu}_Reads.fasta" ]]; then
+            cat OTU_Component_Reads/"${sample}_${mergedotu}_Reads.fasta" >> OTU_Component_Reads/"${sample}_${keptotu}_Reads.fasta"
+            rm OTU_Component_Reads/"${sample}_${mergedotu}_Reads.fasta"
+        fi
+    done
+    nmerged=$(( $(wc -l < "${runid}__${name}__merged_OTUs.tsv") - 1 ))
+    (( nmerged > 0 )) && echo "Merged $nmerged OTU(s) that were identical to another OTU of the same sample after indel correction"
+
+    # Run-wide chimera screening of the OTU consensus sequences, all platforms: all OTUs of the run (every
+    # sample and primer pair's OTUs together) are screened de novo, so a chimera of templates from different
+    # wells is found as well; a parent must have >= chimera_abskew x the OTU's reads. For PacBio and Illumina
+    # this comes after the per-sample screen of the reads; for ONT it is the only chimera screen.
+    if [[ "$ampsize" -ge 200 ]]; then
         T=$(date +%s); TL=$(date "+%Y-%m-%d %H:%M:%S")
         echo -e "******** Chimera screening OTU consensus sequences"
         sed -E '/^>/ s/\|reads-([0-9]+)(.*)$/|reads-\1\2;size=\1/' \
@@ -1372,8 +1471,18 @@ process_primer_dir() {
             --mindiv "$chimera_mindiv" \
             --nonchimeras "$runid".corrected.nochim.fasta \
             --xsize \
-            --threads $cores
+            --threads $cores \
+            || { echo "ERROR: chimera screening (vsearch) failed for $name"; exit 1; }
         rm -f "$runid".sized.fasta
+        # list the removed OTUs and delete their component reads
+        grep '^>' "$runid".corrected.fasta | cut -c2- | sort > chim_before.txt
+        grep '^>' "$runid".corrected.nochim.fasta | cut -c2- | sort > chim_after.txt
+        comm -23 chim_before.txt chim_after.txt > "${runid}__${name}__chimeras_removed.txt"
+        while IFS='|' read -r otu_sample otu_num _; do
+            rm -f "OTU_Component_Reads/${otu_sample}_${otu_num}_Reads.fasta"
+        done < "${runid}__${name}__chimeras_removed.txt"
+        echo "Removed $(wc -l < "${runid}__${name}__chimeras_removed.txt") chimeric OTU(s) of $(wc -l < chim_before.txt) (${runid}__${name}__chimeras_removed.txt)"
+        rm -f chim_before.txt chim_after.txt
         mv "$runid".corrected.nochim.fasta "$runid".corrected.fasta
         T2=$(date +%s); T2L=$(date "+%Y-%m-%d %H:%M:%S")
         log_step "${name}:Chimera removal" "$TL" "$T2L" $(( T2 - T ))
@@ -1402,6 +1511,7 @@ process_primer_dir() {
     fi
     reflib=$(basename "$reflib_matches")
     reflib_path="$reference_library_directory/$reflib"
+    refs_used+=("${name}: ${reflib} (taxonomy; BIN matching for COI-5P)")
     if [[ "$(head -c1 "$reflib_path" 2>/dev/null)" != ">" ]]; then
         echo "ERROR: Reference library does not appear to be a FASTA file: $reflib_path"
         exit 1
@@ -1425,7 +1535,8 @@ process_primer_dir() {
         --tabbedout "$runid".table \
         --strand plus \
         --sintax_cutoff $tax_prob \
-        "${sintax_opts[@]}"
+        "${sintax_opts[@]}" \
+        || { echo "ERROR: taxonomy assignment (vsearch --sintax) failed for $name"; exit 1; }
 
     # reformat tax id table
     echo -e "******** Reformatting SINTAX ID table"
@@ -1439,7 +1550,8 @@ process_primer_dir() {
 
     echo -e "******** Inferring barcodes"
     inputreadcount=$(awk 'NR==2 {print $4}' $counts_file)
-    Rscript $scripts_directory/bip3_barcode_inference.R "$runid" "$(pwd)" "$(echo "$inputreadcount * $minreadssatellite" | bc -l)" "$marker" "$name" "$min_rank_match" "$coi_expected_lengths" "$minreads"
+    Rscript $scripts_directory/bip3_barcode_inference.R "$runid" "$(pwd)" "$(echo "$inputreadcount * $minreadssatellite" | bc -l)" "$marker" "$name" "$min_rank_match" "$coi_expected_lengths" "$minreads" \
+        || { echo "ERROR: barcode inference (bip3) failed for $name"; exit 1; }
 
     T2=$(date +%s); T2L=$(date "+%Y-%m-%d %H:%M:%S")
     log_step "${name}:Barcode inference" "$TL" "$T2L" $(( T2 - T ))
@@ -1469,7 +1581,7 @@ process_primer_dir() {
         if [[ ! -f "$vsearch_udb" ]] || ! vsearch --usearch_global "$runid".corrected.fasta \
             --db "$vsearch_udb" \
             --blast6out bin_raw.txt \
-            --id "$bin_thresh" \
+            --id "$bin_search_id" \
             --maxhits "$bin_maxhits" \
             --maxaccepts "$bin_maxaccepts" \
             --maxrejects "$bin_maxrejects" \
@@ -1487,13 +1599,17 @@ process_primer_dir() {
             n = split($2, h, "|")
             bin = (n >= 2) ? h[2] : "NA"
             sub(/;.*/, "", bin)
-            print $1, bin, $3, $4
+            pid = h[1]
+            sub(/;.*/, "", pid)
+            print $1, bin, $3, $4, pid
         }' bin_raw.txt | sort -k1,1 -k3nr -k4nr | awk '!seen[$1]++' > bin_results.tsv
         rm bin_raw.txt
 
-        python3 - "${runid}__${name}__OTUDetails.tsv" bin_results.tsv <<'PYEOF'
+        # The nearest library record is reported for every OTU (down to --bin_search_id); BIN_Match
+        # says whether it is close enough to assign the OTU to that BIN (the BIN assign threshold).
+        python3 - "${runid}__${name}__OTUDetails.tsv" bin_results.tsv "$bin_thresh" <<'PYEOF'
 import csv, re, sys
-otu_file, bin_file = sys.argv[1], sys.argv[2]
+otu_file, bin_file, thresh = sys.argv[1], sys.argv[2], 100 * float(sys.argv[3])
 # bip3 rewrites "reads-N" in an OTU's name after negative-control subtraction, so match
 # on the name without it.
 key = lambda name: re.sub(r'\|reads-\d+', '', name)
@@ -1501,21 +1617,23 @@ bin_map = {}
 with open(bin_file) as f:
     for line in f:
         p = line.rstrip('\n').split('\t')
-        if len(p) >= 4:
-            bin_map[key(p[0])] = (p[1], p[2], p[3])
+        if len(p) >= 5:
+            bin_map[key(p[0])] = p[1:5]
 rows = []
 with open(otu_file) as f:
     reader = csv.DictReader(f, delimiter='\t')
-    fieldnames = reader.fieldnames + ["BIN", "Pct_Match", "Overlap_bp"]
+    fieldnames = reader.fieldnames + ["BIN", "Pct_Match", "Overlap_bp", "BIN_Hit", "BIN_Match"]
     for row in reader:
         hit = bin_map.get(key(row["Sequence_Name"]))
         if hit:
-            row["BIN"], row["Pct_Match"], row["Overlap_bp"] = hit
+            row["BIN"], row["Pct_Match"], row["Overlap_bp"], row["BIN_Hit"] = hit
+            row["BIN_Match"] = "BIN_MATCH" if float(hit[1]) >= thresh else "NO_MATCH"
         else:
-            row["BIN"] = row["Pct_Match"] = row["Overlap_bp"] = "NA"
+            row["BIN"] = row["Pct_Match"] = row["Overlap_bp"] = row["BIN_Hit"] = "NA"
+            row["BIN_Match"] = "NO_MATCH"
         rows.append(row)
 with open(otu_file, 'w', newline='') as f:
-    writer = csv.DictWriter(f, fieldnames=fieldnames, delimiter='\t')
+    writer = csv.DictWriter(f, fieldnames=fieldnames, delimiter='\t', lineterminator='\n')
     writer.writeheader()
     writer.writerows(rows)
 PYEOF
@@ -1826,12 +1944,19 @@ sanitized=$(awk -F'\t' -v OFS='\t' -v refdir="$reference_library_directory" \
     -v n_prim="$DICTCOL_OTU_PRIMARY" -v n_sec="$DICTCOL_OTU_SECONDARY" \
     -v n_tax="$DICTCOL_TAX_PROB" -v n_bin="$DICTCOL_BIN_THRESH" '
 
-function clean(seq) {
+function clean(seq,    n, parts, i, s, out) {
+    # a primer cocktail is several comma-separated sequences under one primer name; clean each one
     gsub(/[[:space:]-]/, "", seq)
-    seq = toupper(seq)
-    gsub(/I/, "N", seq)
-    gsub(/[^ACGTRYSWKMBDHVN]/, "N", seq)
-    return seq
+    n = split(toupper(seq), parts, ",")
+    out = ""
+    for (i = 1; i <= n; i++) {
+        s = parts[i]
+        if (s == "") continue
+        gsub(/I/, "N", s)
+        gsub(/[^ACGTRYSWKMBDHVN]/, "N", s)
+        out = out (out == "" ? "" : ",") s
+    }
+    return out
 }
 
 function check_prob(val, colname, row) {
@@ -2286,28 +2411,40 @@ function revcomp(seq,    i, c, out) {
 {
     f_name = $1
     r_name = $2
-    f_seq  = $3
-    r_seq  = $4
 
-    f_ov = int(length(f_seq) * ov)
-    r_ov = int(length(r_seq) * ov)
+    # A primer cocktail has several comma-separated sequences under one primer name. Every forward x
+    # reverse combination gets its own linked adapter, named <pair>~1, <pair>~2, ... (cutadapt needs
+    # unique names); their reads are merged back into <pair> straight after the primer split below.
+    nf = split($3, fs, ",")
+    nr = split($4, rs, ",")
+    k = 0
+    for (i = 1; i <= nf; i++) {
+        for (j = 1; j <= nr; j++) {
+            f_seq = fs[i]
+            r_seq = rs[j]
 
-    header = ">" f_name "_" r_name
+            f_ov = int(length(f_seq) * ov)
+            r_ov = int(length(r_seq) * ov)
 
-    f_part = f_seq \
-             ";min_overlap=" f_ov \
-             ";max_error_rate=" err1 \
-             ";required"
+            k++
+            header = ">" f_name "_" r_name ((nf * nr > 1) ? "~" k : "")
 
-    r_seq_rc = revcomp(r_seq)
+            f_part = f_seq \
+                     ";min_overlap=" f_ov \
+                     ";max_error_rate=" err1 \
+                     ";required"
 
-    r_part = r_seq_rc \
-             ";min_overlap=" r_ov \
-             ";max_error_rate=" err2 \
-             ";required"
+            r_seq_rc = revcomp(r_seq)
 
-    print header
-    print f_part "..." r_part
+            r_part = r_seq_rc \
+                     ";min_overlap=" r_ov \
+                     ";max_error_rate=" err2 \
+                     ";required"
+
+            print header
+            print f_part "..." r_part
+        }
+    }
 }
 ' primer_sequences.tsv > linked_primers.fasta
 
@@ -2323,6 +2460,12 @@ cutadapt -j "$cores" \
     all.fastq
 
 rm all.fastq
+
+# primer cocktails: merge the reads of every <pair>~k combination into the one <pair> file
+for f in *~*.fastq; do
+    [[ -e "$f" ]] || continue
+    cat "$f" >> "${f%%~*}.fastq" && rm "$f"
+done
 
 for f in *.fastq; do
     name="${f%.fastq}"
@@ -2353,7 +2496,8 @@ process_all_primers
 T=$(date +%s); TL=$(date "+%Y-%m-%d %H:%M:%S")
 
 echo -e "******** Generating report for $runid"
-Rscript $scripts_directory/bip4_reporting.R "$runid" "$(pwd)"
+Rscript $scripts_directory/bip4_reporting.R "$runid" "$(pwd)" \
+    || { echo "ERROR: report generation (bip4) failed"; exit 1; }
 
 T2=$(date +%s); T2L=$(date "+%Y-%m-%d %H:%M:%S")
 log_step "Report generation" "$TL" "$T2L" $(( T2 - T ))
@@ -2362,13 +2506,24 @@ log_step "Report generation" "$TL" "$T2L" $(( T2 - T ))
 # Write publication metrics
 # ---------------------------
 
+# Every tunable setting, defaults included, so a run can be repeated from this file alone.
+all_settings=$(
+    for s in platform minreads min_rank_match parallel_sintax cores_to_leave \
+             min_read_and_primer_length max_read_and_primer_length \
+             umi_overlap_min primer_overlap_min error_umi1 error_umi2 error_primer1 error_primer2 \
+             minreadssatellite chimera_abskew chimera_mindiv coi_expected_lengths \
+             minoverlap bin_search_id bin_maxhits bin_maxaccepts bin_maxrejects; do
+        printf '  --%-28s %s\n' "$s" "${!s}"
+    done
+)
+
 python3 - "$wkdir/parameters.tsv" "$wkdir/publication_metrics.txt" \
-          "$runid" "$platform" "$minreads" "$min_rank_match" "$BIP_VERSION" "$parallel_sintax" \
+          "$runid" "$platform" "$minreads" "$min_rank_match" "$BIP_VERSION" "$parallel_sintax" "$all_settings" \
 <<'PYEOF'
 import sys, csv
 from datetime import date
 
-params_file, out_file, runid, platform, minreads, min_rank_match, bip_version, parallel_sintax = sys.argv[1:9]
+params_file, out_file, runid, platform, minreads, min_rank_match, bip_version, parallel_sintax, all_settings = sys.argv[1:10]
 
 dict_cols = [
     'Forward Primer Name', 'Reverse Primer Name',
@@ -2401,6 +2556,9 @@ with open(out_file, 'w') as f:
     f.write(f'Min reads:          {minreads}\n')
     f.write(f'Min rank match:     {min_rank_match}\n')
     f.write(f'Parallel SINTAX:    {parallel_sintax}\n\n')
+    f.write('All settings (flag and value, including defaults)\n')
+    f.write('-------------------------------------------------\n')
+    f.write(all_settings + '\n\n')
     f.write('Primer pair parameters\n')
     f.write('----------------------\n')
     f.write('\t'.join(dict_cols) + '\n')
@@ -2420,6 +2578,14 @@ PYEOF
     printf "%-20s%s\n" "seqtk:"      "$(seqtk 2>&1 | grep -i 'version' | head -1 | sed 's/.*[Vv]ersion:*\s*//')"
     printf "%-20s%s\n" "python3:"    "$(python3 --version 2>&1)"
     printf "%-20s%s\n" "R:"          "$(R --version 2>/dev/null | head -1)"
+    echo ""
+    echo "Reference files used"
+    echo "--------------------"
+    if (( ${#refs_used[@]} )); then
+        printf "%s\n" "${refs_used[@]}"
+    else
+        echo "(none: no primer pair reached taxonomy assignment)"
+    fi
     echo ""
     echo "System"
     echo "------"

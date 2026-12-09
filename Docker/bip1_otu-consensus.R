@@ -5,6 +5,7 @@ args <- commandArgs(trailingOnly = TRUE)
 sampleid <- args[1]
 wkdir <- args[2]
 stage <- args[3]   # primary or secondary
+platform <- if (length(args) >= 4) args[4] else "other"   # BIP's --platform
 
 setwd(wkdir)
 
@@ -101,6 +102,12 @@ for (file in file_list) {
     }
     align <- align[rep(seq_along(align), weights)]
 
+    # A position gets a base (or a gap) only when at least 60% of the reads agree on it, otherwise N;
+    # for nanopore reads a majority (51%) is enough, as their indel noise (homopolymer lengths) would
+    # otherwise turn many columns into N. In DECIPHER, threshold is the fraction of sequences that may be left out of
+    # the consensus and minInformation the fraction that must agree (in v1.1.0 these were swapped, 0.75/0.25,
+    # which made any base carried by >= 25% of the reads win). Gaps count as characters (includeNonLetters).
+    agree <- if (platform == "nanopore") 0.51 else 0.60
     cons <- DNAStringSet(
       ConsensusSequence(
         align,
@@ -108,8 +115,8 @@ for (file in file_list) {
         includeTerminalGaps = TRUE,
         ambiguity = FALSE,
         noConsensusChar = "N",
-        threshold = 0.75,
-        minInformation = 0.25
+        threshold = 1 - agree,
+        minInformation = agree
       )
     )
     

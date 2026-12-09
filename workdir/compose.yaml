@@ -4,7 +4,7 @@ name: bip
 
 services:
   bip:
-    image: ghcr.io/cbg-innov/bip:latest
+    image: ghcr.io/cbg-innov/bip:${BIP_VERSION:-latest}
     pull_policy: missing
     working_dir: /BIP
     volumes:

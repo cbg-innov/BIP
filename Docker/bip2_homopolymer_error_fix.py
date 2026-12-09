@@ -21,6 +21,22 @@ v1.1 2026-10-23
 In the pairwise alignment step, new logic examines all equally high-scoring alignments and preferentially
 selects one which maximises gaps placed in or adjacent to homopolymer regions in the query sequence.
 Also, maximum accepted length for a COI barcode sequence has been increased from 670 to 673.
+v1.2 2026-12-02
+Fixed a crash (OverflowError) when a sequence has more co-optimal alignments than len() can return
+(more than 2^63, seen with noisy single-read OTUs on PacBio runs with --minreads 1). The number of
+alignments is now counted once; if it overflows it is treated as more than 100, so only the first 100
+alignments are examined, as for any other sequence with over 100 alignments.
+v1.3 2026-12-09
+Correction logic brought in line with MAP's sequence correction step (3-MAP_sequence_correction.py):
+-Extra bases next to a homopolymer on its left (adjacent-L) are now deleted; before, the positions were
+ worked out but the deletion was never applied and the sequence got no flag.
+-The second-tier check now edits every unresolved indel, not only the first one.
+-When some positions of a gap run are fixed by deleting Ns, only the remaining positions go on to the
+ homopolymer check, and later deletions are shifted past the deleted Ns.
+-uncertain_edits.fasta is written without alignment gaps and in upper case.
+-If the translation table cannot be read from the reference header, table 5 is used with a warning.
+-Changed handling of short sequences which were padded with many terminal Ns; now before final output,
+ terminal Ns are deleted except for the number needed to maintain the correct reading frame.
 """
 
 import sys
@@ -157,6 +173,7 @@ def homopolymer_length(seq, index):
     # Count to left
     left_count = 0
     l = left_index
+    left_start_index = index
     while l >= 0 and (seq[l] == base_left or seq[l] == '-' or seq[l] == 'N'):
         left_start_index = l
         if seq[l] != '-':
@@ -168,6 +185,7 @@ def homopolymer_length(seq, index):
     # Count to right
     right_count = 0
     r = right_index
+    right_end_index = index
     while r < len(seq) and (seq[r] == base_right or seq[r] == '-' or seq[r] == 'N'):
         right_end_index = r
         if seq[r] != '-':
@@ -304,11 +322,11 @@ def homopolymer_preference(alignment):
     return score
 
 def second_tier_check(seq_name, qry_aln_edited, indels_not_corrected_list):
-    for run in indels_not_corrected_list:
-        query_or_reference = run.pop(0)
-        # Take the first letter of the list to tell us if this is a gap in the query or the reference.
-        # This also removes the letter from the current gap run list.
-                
+    for gap_run in indels_not_corrected_list:
+        query_or_reference = gap_run[0]
+        run = gap_run[1:]
+        # The first item tells us if this is a gap in the query or the reference; the rest are the positions.
+
         if len(run) <= 2: # only try to correct 1 or 2 consecutive gaps
             if query_or_reference == 'r':
                 # Gap is in the reference sequence.
@@ -320,9 +338,10 @@ def second_tier_check(seq_name, qry_aln_edited, indels_not_corrected_list):
                 # Gap is in the query sequence.
                 # Replace these gaps with Ns, and leave the reference alone.
                 qry_aln_edited = qry_aln_edited[:run[0]] + ('n' * len(run)) + qry_aln_edited[(run[-1]+1):]
-                print('Added Ns to sequence', seq_name,'at position(s)', run, '(non-homopolymer)')               
+                print('Added Ns to sequence', seq_name,'at position(s)', run, '(non-homopolymer)')
 
-        return(qry_aln_edited)
+    # Return only after every unresolved gap run has been edited
+    return(qry_aln_edited)
 
 def hmm_check(input_sequence, trans_table):
     sequence_nogaps = input_sequence.replace('-','')
@@ -441,19 +460,29 @@ for qry_record in qry_seq_list:
     ref_seq = hit_seqs_dict[hit]
     # Get codon translation table as the characters after the last '|' in the fasta header of the topt hit;
     # This is assumed to be the correct translation table for this query sequence
-    trans_table = int(hit.rsplit('|',1)[-1])
+    try:
+        trans_table = int(hit.rsplit('|',1)[-1])
+    except ValueError:
+        trans_table = 5
+        print('Warning: could not read the translation table from', hit, '- using table', trans_table)
     edited_name = seq_name
     
     # Carry out pairwise alignment of query sequence with its top hit
     alignments = aligner.align(ref_seq, qry_seq)
 
-    if len(alignments) == 1:
+    # The number of co-optimal alignments can exceed what len() can return (OverflowError)
+    try:
+        n_alignments = len(alignments)
+    except OverflowError:
+        n_alignments = float('inf')
+
+    if n_alignments == 1:
         # If only one alignment exists, no check is needed, it will be used.
         best_alignments = alignments
 
     # if there is more than one alignment, select alignments where gaps are part of or adjacent to homopolymers
     else:
-        if len(alignments) > 100:
+        if n_alignments > 100:
         # Sequences that are highly divergent from their nearest neighbour may have a very large number of equally high-scoring
         # alignments, which causes significant slowdown. If the number of alignments is over 100, we will only look at the first 100. 
             alignments = islice(alignments, 100)
@@ -537,6 +566,8 @@ for qry_record in qry_seq_list:
                 
                 if len(run) <= 2: # only try to correct 1 or 2 consecutive gaps
                     N_index_list = []
+                    N_index_hp_list = []
+                    Ns_deleted_hp = 0
                     # First, if the gap is in the reference, are the exact position(s) corresponding to the gap(s) Ns? These are safe to delete even without checking for homopolymers.
                     if query_or_reference == 'r':
                         
@@ -552,7 +583,11 @@ for qry_record in qry_seq_list:
                         if Ns_deleted == len(run):
                             # We've made all the corrections we need by deleting Ns. Move on to the next gap run or sequence
                             continue
-                    
+                        else:
+                            # An N at the gap was deleted but another gap position remains to correct:
+                            # remove the position already corrected from the current gap run.
+                            run = [pos for pos in run if pos not in N_index_list]
+
                     # Otherwise, do the homopolymer check.
                     letter, placement, homopolymer, left_start_index, right_end_index = homopolymer_length(qry_aln_edited,run[0])
                     # we are always looking at whether the corresponding position in the QUERY sequences is part of a HP
@@ -572,10 +607,10 @@ for qry_record in qry_seq_list:
                      
                                 for index, character in enumerate(homopolymer):
                                                                         
-                                    if (character == 'N') & (Ns_deleted < len(run)):
+                                    if (character == 'N') & (Ns_deleted_hp < len(run)):
                                         updated_hp = updated_hp[:index] + '-' + updated_hp[index+1:]
-                                        N_index_list.append(index+left_start_index)
-                                        Ns_deleted += 1
+                                        N_index_hp_list.append(index+left_start_index)
+                                        Ns_deleted_hp += 1
                                 
                                 # Logic here is different depending on whether current gap is "part" or "adjacent" to the HP
                                 
@@ -595,14 +630,17 @@ for qry_record in qry_seq_list:
                                 elif placement == 'adjacent-R':
                                     qry_aln_edited = qry_aln_edited[:run[-1]+1] + updated_hp + qry_aln_edited[right_end_index+1:]
 
-                                print('Deleted ambiguous nucleotides from sequence', seq_name,'at position(s)', N_index_list, '(homo)', placement)
+                                print('Deleted ambiguous nucleotides from sequence', seq_name,'at position(s)', N_index_hp_list, '(homo)', placement)
                                 autocorrect_bool_list.append(True)
 
-                            if Ns_deleted == len(run):
+                            if Ns_deleted_hp == len(run):
                                 # We've made all the corrections we need by deleting Ns. Move on to the next gap run or sequence
                                 continue
-                            
-                            else:                                   
+
+                            else:
+                                # If any Ns were deleted from the homopolymer, remove those positions from the gap run.
+                                run = [pos for pos in run if pos not in N_index_hp_list]
+
                                 if placement == 'part':
                                 # The position we are looking at is part of the homopolymer.
                                     for b in run:
@@ -629,14 +667,24 @@ for qry_record in qry_seq_list:
                                 # The homopolymer is adjacent (either to the left or right) of the position we are looking at.
                                 # If left, delete the right-most bases. If right, delete the left-most.
                                 elif placement == 'adjacent-L':
-                                
+
                                     for d in run:
                                         deletion_index_list.append(d - len(run))
-                                            
+
+                                    # If any Ns were deleted, shift the positions to delete by that number.
+                                    deletion_index_list = [x - Ns_deleted - Ns_deleted_hp for x in deletion_index_list]
+
+                                    qry_aln_edited = qry_aln_edited[:deletion_index_list[0]] + ('-' * len(run)) + qry_aln_edited[(deletion_index_list[-1]+1):]
+                                    print('Deleted bases from sequence', seq_name,'at position(s)', deletion_index_list, placement)
+                                    autocorrect_bool_list.append(True)
+
                                 elif placement == 'adjacent-R':
                                     for d in run:
-                                         deletion_index_list.append(d + len(run))       
-                                            
+                                         deletion_index_list.append(d + len(run))
+
+                                    # If any Ns were deleted, shift the positions to delete by that number.
+                                    deletion_index_list = [x + Ns_deleted + Ns_deleted_hp for x in deletion_index_list]
+
                                     qry_aln_edited = qry_aln_edited[:deletion_index_list[0]] + ('-' * len(run)) + qry_aln_edited[(deletion_index_list[-1]+1):]
                                     print('Deleted bases from sequence', seq_name,'at position(s)', deletion_index_list, placement)
                                     autocorrect_bool_list.append(True)
@@ -718,7 +766,7 @@ for qry_record in qry_seq_list:
                 non_hp_edit = True
                 temp_name = edited_name + '|autoedit_nonHP'
                 edited_name = edited_name + '|check'
-                uncertain_dict[temp_name] = qry_aln_second_tier
+                uncertain_dict[temp_name] = qry_aln_second_tier.replace('-','').upper()
             hmm_check_needed = False
 
     if hmm_check_needed == True:
@@ -729,6 +777,23 @@ for qry_record in qry_seq_list:
         stop_count += 1
 
     qry_aln_edited_nogaps = qry_aln_edited.replace('-','')
+
+    # For sequences which were padded with many terminal Ns, remove all except those needed to maintain the reading frame.
+    # Count leading and trailing Ns
+    start = len(qry_aln_edited_nogaps) - len(qry_aln_edited_nogaps.lstrip('Nn'))
+    end = len(qry_aln_edited_nogaps.rstrip('Nn'))
+
+    # Retain leading Ns to preserve the original reading frame
+    keep_start = start % 3
+
+    # Determine sequence boundaries after trimming the beginning
+    new_start = start - keep_start
+
+    # Retain trailing Ns so that the sequence from position 2 (1-based) has a length divisible by 3
+    coding_length = end - new_start - 1
+    keep_end = (-coding_length) % 3
+
+    qry_aln_edited_nogaps = qry_aln_edited_nogaps[new_start:end + keep_end]
 
     # After doing all possible edits, now check the final sequence for length.
 

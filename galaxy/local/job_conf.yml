@@ -1,0 +1,23 @@
+# Job configuration for running BIP in a local Galaxy (planemo serve), with tools in Docker.
+# local_slots = cores per job (GALAXY_SLOTS); the BIP tool passes it on to BIP (as --cores_to_leave).
+# serve_bip_galaxy.sh sets it from --threads; to use this file directly, edit local_slots and run
+#   planemo serve --docker --job_config_file galaxy/local/job_conf.yml galaxy/bip/bip.xml
+runners:
+  local:
+    load: galaxy.jobs.runners.local:LocalJobRunner
+    workers: 1
+
+execution:
+  default: local
+  environments:
+    local:
+      runner: local
+      local_slots: 2
+      tmp_dir: true
+      docker_enabled: true
+      docker_cmd: docker
+      docker_volumes: $defaults
+
+tools:
+  - class: local
+    environment: local

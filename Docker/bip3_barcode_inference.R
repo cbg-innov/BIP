@@ -471,20 +471,25 @@ output <- output %>%
   group_by(Sample) %>%
   group_modify(~{
     df <- .x
-    # Tie-breaking, in order: matches at ranks below --min_rank_match, then distance
+    # Tie-breaking, in order: well-supported candidates first (>= 10% of the best candidate's reads), then
+    # matches at ranks below --min_rank_match, then distance
     # from the target amplicon length (so 655 beats 664 against a 658 target), then
     # ambiguous bases, then read count. OTUs equidistant from the target length stay
     # tied on length and are separated by the criteria that follow.
     candidates <- df %>%
       filter(OTUDestination == "target") %>%
-      mutate(LengthDist = abs(SeqLength - target_length)) %>%
-      arrange(desc(LowRankScore), LengthDist, Ns, desc(ReadCount))
+      mutate(LengthDist = abs(SeqLength - target_length),
+             # Well supported: at least 10% of the reads of the best-supported candidate. Supported candidates
+             # always win, so a low-read OTU with a deeper taxonomy match cannot outrank the well's main barcode.
+             Supported = ReadCount >= 0.10 * max(ReadCount)) %>%
+      arrange(desc(Supported), desc(LowRankScore), LengthDist, Ns, desc(ReadCount))
 
     if (nrow(candidates) == 0) return(df)
 
     top <- candidates[1, ]
     tied <- candidates %>%
-      filter(LowRankScore == top$LowRankScore,
+      filter(Supported    == top$Supported,
+             LowRankScore == top$LowRankScore,
              LengthDist    == top$LengthDist,
              Ns            == top$Ns,
              ReadCount     == top$ReadCount)
